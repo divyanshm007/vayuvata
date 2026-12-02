@@ -15,7 +15,9 @@ AS
         map(x, inMin, inMax, outMin, outMax) = (x - inMin) * (outMax - outMin) / (inMax - inMin) + outMin   (integer, truncating division, NO clamping),
         AQI = MAX(PM2.5 sub-index, PM10 sub-index). Values above the last breakpoint (500) are extrapolated exactly like the firmware.
   If pm25 OR pm10 is NULL the AQI cannot be calculated: aqi and aqi_status stay NULL (no value is invented).
-  The firmware already applies its PM calibration (0.77 / 1.10) and moving average before upload, so nothing is re-applied here.
+  The firmware already applies its PM calibration (0.77 / 1.10) and moving average before upload.
+  HALVING (from 2026-12-02, new readings only): the processed row stores pm25 / 2 and pm10 / 2 (rounded to the column's 2 decimals), and the AQI is
+  calculated from those halved values. dbo.SensorData keeps exactly what the device sent and is never touched. Older manipulated rows are not changed.
 */
 BEGIN
     SET NOCOUNT ON;
@@ -35,11 +37,12 @@ BEGIN
         (SourceSensorDataID, ID, device_id, data_date, data_time, recorded_at, aqi, aqi_status, pm10, pm25,
          no2_ppm, so2_ppm, co_ppm, tvoc_ppb, humidity, temperature, outer_temperature, outer_humidity, created_at)
     SELECT
-        s.ID, s.ID, s.device_id, s.data_date, s.data_time, s.recorded_at, calc.aqi, st.aqi_status, s.pm10, s.pm25,
+        s.ID, s.ID, s.device_id, s.data_date, s.data_time, s.recorded_at, calc.aqi, st.aqi_status, half.h10, half.h25,
         s.no2_ppm, s.so2_ppm, s.co_ppm, s.tvoc_ppb, s.humidity, s.temperature, s.outer_temperature, s.outer_humidity, s.created_at
     FROM @SensorDataIds i
     JOIN dbo.SensorData s ON s.ID = i.SensorDataID
-    CROSS APPLY (SELECT p25 = CAST(s.pm25 AS bigint), p10 = CAST(s.pm10 AS bigint)) pm      -- (int) cast: truncates toward zero, NULL stays NULL
+    CROSS APPLY (SELECT h25 = CAST(s.pm25 / 2.0 AS decimal(8,2)), h10 = CAST(s.pm10 / 2.0 AS decimal(8,2))) half   -- PM halved first (NULL stays NULL)
+    CROSS APPLY (SELECT p25 = CAST(half.h25 AS bigint), p10 = CAST(half.h10 AS bigint)) pm      -- (int) cast of the halved value: truncates toward zero, NULL stays NULL
     CROSS APPLY (SELECT
         a25 = CASE WHEN pm.p25 IS NULL THEN NULL
                    WHEN pm.p25 <= 30  THEN (pm.p25 - 0)   * 50 / 30  + 0
